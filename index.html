@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tuiles ntfy</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef2f1,#132024);--card:light-dark(#fff,#1d2e33);--ink:light-dark(#16282d,#e6efee);--line:light-dark(#c5d2d0,#38525a);--act:light-dark(#0b6e69,#5cd0c6);--on:light-dark(#fff,#06201e);--err:light-dark(#b3261e,#ff9a91)}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:900px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+header{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+h1{font-size:1.3rem;margin:0 auto 0 0}h2{font-size:1rem;margin:20px 0 8px}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+button{cursor:pointer}.go{background:var(--act);color:var(--on);border-color:var(--act)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
+.tile{min-height:104px;text-align:left;border-bottom:5px solid var(--act);display:flex;flex-direction:column;justify-content:space-between}
+.tile.p5{border-bottom-color:var(--err)}.tile b{font-size:1.05rem}.tile small{opacity:.7;overflow-wrap:anywhere}
+.tile.arm{background:var(--act);color:var(--on)}.edit .tile{border-style:dashed}
+dialog{width:min(440px,94vw);background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px}
+label{display:block;margin-bottom:8px;font-size:.9rem}label>*{display:block;width:100%}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+#status{position:sticky;bottom:8px;margin-top:16px;padding:10px 12px;border-radius:8px;background:var(--card);border:1px solid var(--line)}
+#status:empty{display:none}#status.err{color:var(--err);border-color:var(--err)}
+ul{padding-left:18px;font-size:.9rem}
+</style>
+</head>
+<body>
+<header>
+<h1>Tuiles ntfy</h1>
+<button id="addT" class="go">Ajouter un message</button>
+<button id="accs">Comptes</button>
+<button id="edit">Modifier</button>
+</header>
+<main id="main"></main>
+<div id="status" role="status"></div>
+<h2>Derniers envois</h2><ul id="log"></ul>
+<div class="row"><button id="exp">Exporter</button><button id="imp">Importer</button><input type="file" id="file" accept=".json" hidden></div>
+<dialog id="dlg"><form method="dialog" id="form"></form></dialog>
+<script>
+const $=s=>document.querySelector(s), KEY='tuiles-ntfy';
+let db={accounts:[{id:'a1',name:'ntfy.sh (sans compte)',server:'https://ntfy.sh',auth:''}],tiles:[],log:[]}, editing=false;
+try{const s=localStorage.getItem(KEY); if(s) db=JSON.parse(s)}catch(e){say('Lecture de la sauvegarde impossible : '+e.message,true)}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(db))}catch(e){say('Sauvegarde impossible dans ce navigateur.',true)}}
+function say(t,err){const s=$('#status');s.textContent=t;s.className=err?'err':''}
+const esc=v=>String(v??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+
+function render(){
+  const m=$('#main');m.innerHTML='';m.className=editing?'edit':'';
+  if(!db.tiles.length) m.innerHTML='<p>Aucune tuile. Créez d’abord vos comptes (si besoin), puis « Ajouter un message ».</p>';
+  for(const g of new Set(db.tiles.map(t=>t.group||'Messages'))){
+    m.insertAdjacentHTML('beforeend',`<h2>${esc(g)}</h2><div class="grid"></div>`);
+    const grid=m.lastElementChild;
+    db.tiles.filter(t=>(t.group||'Messages')===g).forEach(t=>{
+      const b=document.createElement('button');b.className='tile p'+t.priority;
+      const a=db.accounts.find(a=>a.id===t.account);
+      b.innerHTML=`<b>${esc(t.label)}</b><small>${esc(t.topic)}<br>${esc(a?a.name:'compte supprimé')}</small>`;
+      b.onclick=()=>editing?tileForm(t):press(t,b);
+      grid.append(b);
+    });
+  }
+  $('#log').innerHTML=db.log.map(l=>`<li>${esc(l)}</li>`).join('')||'<li>Aucun envoi</li>';
+}
+
+function press(t,b){
+  if(t.confirm&&!b.classList.contains('arm')){
+    b.classList.add('arm');say('Touchez à nouveau « '+t.label+' » pour envoyer.');
+    setTimeout(()=>b.classList.remove('arm'),3000);return;
+  }
+  send(t,b);
+}
+
+async function send(t,b){
+  const a=db.accounts.find(a=>a.id===t.account);
+  if(!a) return say('Compte introuvable : modifiez la tuile.',true);
+  b.disabled=true;say('Envoi en cours…');
+  const headers={};
+  if(a.auth==='token') headers.Authorization='Bearer '+a.token;
+  if(a.auth==='basic') headers.Authorization='Basic '+btoa(String.fromCharCode(...new TextEncoder().encode(a.user+':'+a.pass)));
+  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),10000);
+  const failed=[];
+  for(const topic of t.topic.split(',').map(s=>s.trim()).filter(Boolean)){
+    try{
+      const r=await fetch(a.server,{method:'POST',headers,signal:ctl.signal,body:JSON.stringify({
+        topic,title:t.title||undefined,message:t.message,priority:+t.priority,
+        tags:t.tags?t.tags.split(',').map(s=>s.trim()):undefined})});
+      if(!r.ok) failed.push(topic+' : '+(r.status===401||r.status===403?'accès refusé (vérifiez le compte)':r.status===429?'limite d’envoi atteinte':'erreur '+r.status));
+    }catch(e){failed.push(topic+' : '+(e.name==='AbortError'?'pas de réponse, envoi incertain':'serveur injoignable'))}
+  }
+  clearTimeout(timer);
+  const res=failed.length?'Échec. '+failed.join(' ; '):'Envoyé : '+t.label;
+  db.log=[new Date().toLocaleString('fr-FR')+' — '+res,...db.log].slice(0,10);
+  save();render();say(res,!!failed.length);
+}
+
+function field(k,l,v,extra=''){return `<label>${l}<input name="${k}" value="${esc(v)}" ${extra}></label>`}
+function select(k,l,v,opts){return `<label>${l}<select name="${k}">${opts.map(([o,n])=>`<option value="${esc(o)}"${o==v?' selected':''}>${esc(n)}</option>`).join('')}</select></label>`}
+function open(html,onSave,onDel){
+  const f=$('#form');
+  f.innerHTML=html+`<div class="row"><button class="go" value="ok">Enregistrer</button><button value="no" formnovalidate>Annuler</button>${onDel?'<button type="button" id="del">Supprimer</button>':''}</div>`;
+  f.onsubmit=e=>{if(e.submitter?.value==='ok'){onSave(Object.fromEntries(new FormData(f)));save();render()}};
+  if(onDel) f.querySelector('#del').onclick=function(){
+    if(this.dataset.sure){onDel();save();render();$('#dlg').close()}
+    else{this.dataset.sure=1;this.textContent='Confirmer la suppression'}
+  };
+  $('#dlg').showModal();
+}
+
+function tileForm(t){
+  const v=t||{priority:'3',account:db.accounts[0]?.id,confirm:''};
+  if(!db.accounts.length) return say('Ajoutez d’abord un compte.',true);
+  open(field('label','Nom de la tuile',v.label,'required')+field('group','Groupe (menu)',v.group)
+   +select('account','Compte',v.account,db.accounts.map(a=>[a.id,a.name]))
+   +field('topic','Abonnement(s), séparés par des virgules',v.topic,'required pattern="[A-Za-z0-9_, \\-]+"')
+   +field('title','Titre',v.title)
+   +`<label>Message<textarea name="message" rows="3" required>${esc(v.message)}</textarea></label>`
+   +select('priority','Priorité',v.priority,[['1','Minimale'],['2','Basse'],['3','Normale'],['4','Haute'],['5','Urgente']])
+   +field('tags','Étiquettes ou emojis (ex. warning,pill)',v.tags)
+   +select('confirm','Double appui avant envoi',v.confirm,[['','Non'],['1','Oui']]),
+   d=>t?Object.assign(t,d):db.tiles.push({id:uid(),...d}),
+   t&&(()=>db.tiles=db.tiles.filter(x=>x!==t)));
+}
+
+function accountForm(a){
+  const v=a||{server:'https://ntfy.sh',auth:''};
+  open(field('name','Nom du compte',v.name,'required')+field('server','Adresse du serveur',v.server,'type="url" required')
+   +select('auth','Connexion',v.auth,[['','Sans authentification'],['token','Jeton d’accès'],['basic','Identifiant et mot de passe']])
+   +field('token','Jeton (tk_…)',v.token,'type="password"')+field('user','Identifiant',v.user)+field('pass','Mot de passe',v.pass,'type="password"'),
+   d=>{d.server=d.server.replace(/\/+$/,'');a?Object.assign(a,d):db.accounts.push({id:uid(),...d})},
+   a&&(()=>db.accounts=db.accounts.filter(x=>x!==a)));
+}
+
+$('#addT').onclick=()=>tileForm();
+$('#edit').onclick=e=>{editing=!editing;e.target.textContent=editing?'Terminer':'Modifier';say(editing?'Touchez une tuile pour la modifier.':'');render()};
+$('#accs').onclick=()=>{
+  const f=$('#form');f.onsubmit=null;
+  f.innerHTML='<div class="row">'+db.accounts.map(a=>`<button type="button" data-id="${a.id}">${esc(a.name)}</button>`).join('')+'</div><div class="row"><button type="button" class="go" data-id="">Ajouter un compte</button><button>Fermer</button></div>';
+  f.querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>{$('#dlg').close();accountForm(db.accounts.find(a=>a.id===b.dataset.id))});
+  $('#dlg').showModal();
+};
+$('#exp').onclick=()=>{
+  const l=document.createElement('a');
+  l.href=URL.createObjectURL(new Blob([JSON.stringify({...db,log:[]},null,1)],{type:'application/json'}));
+  l.download='tuiles-ntfy.json';l.click();
+};
+$('#imp').onclick=()=>$('#file').click();
+$('#file').onchange=async e=>{
+  try{
+    const d=JSON.parse(await e.target.files[0].text());
+    if(!Array.isArray(d.tiles)||!Array.isArray(d.accounts)) throw 0;
+    db={log:[],...d};save();render();say('Configuration importée.');
+  }catch{say('Fichier non reconnu : choisissez un export de cette page.',true)}
+  e.target.value='';
+};
+render();
+</script>
+</body>
+</html>
